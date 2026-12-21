@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Czołko 3D Studio</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Fullscreen 3D TV Studio Canvas -->
+  <div id="studio-container"></div>
+
+  <!-- Offscreen always-rendered local video element so Three.js VideoTexture never stalls -->
+  <video id="local-tex-video" autoplay playsinline muted aria-hidden="true"></video>
+
+  <!-- Toast notifications -->
+  <div id="toast-container" aria-live="polite"></div>
+
+  <!-- LANDING / JOIN OVERLAY -->
+  <div id="landing-overlay" class="overlay-center">
+    <div class="landing-card glass">
+      <div class="landing-header">
+        <span class="badge-live">● NA ŻYWO • 3D STUDIO</span>
+        <h1>CZOŁKO <span class="accent">3D</span></h1>
+        <p class="subtitle">
+          Wejdź do studia, usiądź przy stanowisku z kamerką na twarzy i odgadnij swoje tajne hasło!
+        </p>
+      </div>
+
+      <div class="landing-grid">
+        <!-- 3D Character & Webcam Preview + Customizer -->
+        <div class="preview-col">
+          <div class="preview-frame preview-frame-3d">
+            <div id="avatar-preview-3d" class="avatar-preview-canvas"></div>
+            <video id="preview-video" class="hidden" autoplay playsinline muted></video>
+            <div id="preview-placeholder" class="preview-placeholder hidden">
+              <div class="preview-avatar">📷</div>
+              <span id="preview-status-text">Podgląd kamerki</span>
+            </div>
+            <div class="preview-drag-hint" id="preview-drag-hint">↔ Przeciągnij, aby obrócić</div>
+            <div class="preview-controls">
+              <button id="btn-preview-cam" class="icon-pill" type="button" title="Włącz/wyłącz kamerkę">
+                🎥 Kamera
+              </button>
+              <button id="btn-preview-mode" class="icon-pill" type="button" title="Przełącz widok 3D / surowa kamerka">
+                📷 Podgląd
+              </button>
+            </div>
+          </div>
+
+          <!-- Character Customizer -->
+          <div class="customizer-card">
+            <div class="customizer-header">
+              <span class="field-label">Personalizacja postaci</span>
+              <button id="btn-random-avatar" class="btn-mini-rand" type="button" title="Losuj wygląd">🎲 Losuj</button>
+            </div>
+
+            <div class="customizer-tabs" id="customizer-tabs">
+              <button class="cust-tab active" data-cust-tab="tops" type="button">👕 Ubranie</button>
+              <button class="cust-tab" data-cust-tab="pants" type="button">👖 Spodnie</button>
+              <button class="cust-tab" data-cust-tab="hats" type="button">🎩 Czapka</button>
+              <button class="cust-tab" data-cust-tab="accessories" type="button">🕶️ Dodatki</button>
+            </div>
+
+            <div id="customizer-colors-wrap" class="customizer-colors"></div>
+            <div id="customizer-options" class="customizer-options"></div>
+          </div>
+
+          <p id="media-hint" class="media-hint">
+            Kamerka (tylko obraz, bez głosu) pojawi się na twarzy Twojej postaci w studiu.
+          </p>
+        </div>
+
+        <!-- Join / Create Form -->
+        <div class="form-col">
+          <label class="field-label" for="input-name">Twój nick na tabliczce</label>
+          <input id="input-name" class="text-input" type="text" maxlength="18" placeholder="np. Oliwier" autocomplete="nickname" />
+
+          <label class="field-label">Wybierz swoją drużynę</label>
+          <div id="landing-team-grid" class="team-grid"></div>
+
+          <button id="btn-create-room" class="btn btn-primary btn-lg" type="button">
+            ✨ Stwórz nowy pokój
+          </button>
+
+          <div class="divider"><span>lub dołącz kodem</span></div>
+
+          <div class="join-row">
+            <input id="input-room-code" class="text-input code-input" type="text" maxlength="4" placeholder="ABCD" autocomplete="off" />
+            <button id="btn-join-room" class="btn btn-secondary" type="button">
+              Dołącz
+            </button>
+          </div>
+
+          <p id="landing-error" class="error-text hidden"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- IN-ROOM HUD -->
+  <div id="hud" class="hidden">
+    <!-- Top Bar -->
+    <header class="top-bar">
+      <div class="top-left">
+        <div class="brand-chip glass">🎙️ CZOŁKO <span>3D</span></div>
+        <button id="btn-copy-code" class="code-chip glass" type="button" title="Kliknij, aby skopiować link zaproszenia">
+          POKÓJ: <strong id="hud-room-code">----</strong> 📋
+        </button>
+        <div id="hud-status-pill" class="status-pill glass">Poczekalnia</div>
+      </div>
+
+      <div class="top-center">
+        <div id="hud-turn-banner" class="turn-banner glass hidden"></div>
+      </div>
+
+      <div class="top-right">
+        <div class="live-cam-pill glass" title="Wspólna kamera sterowana przez narratora">
+          <span class="live-dot"></span> KAMERA NA ŻYWO
+        </div>
+        <button id="btn-toggle-music" class="icon-btn glass" type="button" title="Muzyka w tle">🎵</button>
+        <button id="btn-toggle-voice" class="icon-btn glass" type="button" title="Głos prowadzącego">🗣️</button>
+        <button id="btn-toggle-sfx" class="icon-btn glass" type="button" title="Efekty dźwiękowe">🔊</button>
+        <button id="btn-toggle-sidebar" class="icon-btn glass" type="button" title="Pokaż/ukryj panel boczny">
+          👥<span id="chat-unread-dot" class="unread-dot hidden"></span>
+        </button>
+        <button id="btn-fullscreen" class="icon-btn glass" type="button" title="Pełny ekran">⛶</button>
+      </div>
+    </header>
+
+    <!-- Lobby Settings Card (docked left while waiting) -->
+    <aside id="lobby-panel" class="lobby-panel glass hidden">
+      <div class="panel-title-row">
+        <h2>Poczekalnia</h2>
+        <span id="lobby-count" class="count-pill">1 / 8</span>
+      </div>
+
+      <div class="invite-box">
+        <div>
+          <small>Kod pokoju</small>
+          <div id="lobby-code-big" class="lobby-code-big">ABCD</div>
+        </div>
+        <button id="btn-copy-link" class="btn btn-secondary btn-sm" type="button">
+          Kopiuj link
+        </button>
+      </div>
+
+      <div class="settings-group">
+        <label class="field-label" for="select-mode">Tryb haseł</label>
+        <select id="select-mode" class="select-input">
+          <option value="random">Losowe z kategorii</option>
+          <option value="custom">Własne (każdy wpisuje osobie obok)</option>
+        </select>
+
+        <div id="category-wrap">
+          <label class="field-label" for="select-category">Kategoria postaci</label>
+          <select id="select-category" class="select-input"></select>
+        </div>
+
+        <label class="field-label" for="select-host-style">Styl prowadzącego</label>
+        <select id="select-host-style" class="select-input">
+          <option value="roast">😈 Złośliwy (Roast)</option>
+          <option value="classic">🎩 Klasyczny (Miły)</option>
+        </select>
+
+        <div class="rules-pill">
+          🏆 Bez limitu czasu • do <strong>3 pkt drużynowych</strong> • podpowiedź po 6 turach bez trafienia
+        </div>
+      </div>
+
+      <div>
+        <label class="field-label">Twoja drużyna (kliknij, aby zmienić)</label>
+        <div id="lobby-team-grid" class="team-grid team-grid-sm"></div>
+      </div>
+
+      <div id="host-lobby-actions" class="lobby-actions">
+        <div class="bot-row">
+          <button id="btn-add-bot" class="btn btn-ghost btn-sm" type="button">🤖 + Dodaj bota (podgląd)</button>
+          <button id="btn-remove-bots" class="btn btn-ghost btn-sm hidden" type="button">Usuń boty</button>
+        </div>
+        <button id="btn-start-game" class="btn btn-primary btn-lg" type="button">
+          ▶ Start gry
+        </button>
+        <p id="lobby-error" class="error-text hidden"></p>
+      </div>
+
+      <div id="guest-lobby-note" class="guest-note hidden">
+        Czekamy, aż host rozpocznie grę. Kamerą na żywo steruje nasz narrator.
+      </div>
+    </aside>
+
+    <!-- Right Collapsible Sidebar -->
+    <aside id="sidebar" class="sidebar glass">
+      <div class="sidebar-tabs">
+        <button class="tab-btn active" data-tab="players" type="button">Gracze</button>
+        <button class="tab-btn" data-tab="chat" type="button">
+          Czat <span id="tab-chat-dot" class="unread-dot inline hidden"></span>
+        </button>
+        <button class="tab-btn" data-tab="notes" type="button">Notatki</button>
+      </div>
+
+      <div id="tab-players" class="tab-pane active">
+        <p class="pane-hint">Wyniki (do 3 pkt) oraz tajne postacie pozostałych graczy.</p>
+        <ul id="player-list" class="player-list"></ul>
+      </div>
+
+      <div id="tab-chat" class="tab-pane">
+        <div class="chat-channels">
+          <button id="btn-ch-global" class="ch-btn active" type="button">
+            🌍 Ogólny <span id="dot-ch-global" class="unread-dot inline hidden"></span>
+          </button>
+          <button id="btn-ch-team" class="ch-btn" type="button">
+            🛡️ Drużynowy <span id="dot-ch-team" class="unread-dot inline hidden"></span>
+          </button>
+        </div>
+        <div id="chat-messages-global" class="chat-messages"></div>
+        <div id="chat-messages-team" class="chat-messages hidden"></div>
+        <form id="chat-form" class="chat-form">
+          <input id="chat-input" class="text-input" type="text" maxlength="240" placeholder="Napisz wiadomość..." autocomplete="off" />
+          <button class="btn btn-secondary btn-sm" type="submit">Wyślij</button>
+        </form>
+      </div>
+
+      <div id="tab-notes" class="tab-pane">
+        <p class="pane-hint">Prywatny notatnik (widzisz go tylko Ty). Zapisuj tu podpowiedzi o swoim haśle.</p>
+        <textarea id="notes-textarea" class="notes-textarea" placeholder="- Czy jestem osobą?&#10;- Czy jestem zwierzęciem?&#10;- Czy pojawiam się w filmach?"></textarea>
+      </div>
+    </aside>
+
+    <!-- Host Subtitle / Speech Banner -->
+    <div id="host-subtitle" class="host-subtitle glass hidden">
+      <div class="host-sub-tag">🎙️ HUBERT • PROWADZĄCY</div>
+      <div id="host-subtitle-text" class="host-sub-text"></div>
+    </div>
+
+    <!-- Active Hint Pill (shown once team unlocks 1st letter) -->
+    <div id="hint-pill" class="hint-pill glass hidden"></div>
+
+    <!-- Active Turn Guess Bar (visible only on your turn) -->
+    <form id="guess-bar" class="guess-bar glass hidden">
+      <input id="guess-input" class="text-input guess-input" type="text" maxlength="32" placeholder="Wpisz postać (np. Shrek, Goku)..." autocomplete="off" />
+      <button id="btn-reveal-hint" class="btn btn-gold hidden" type="button" title="Odkryj pierwszą literę dla całej drużyny">💡 1. litera</button>
+      <button id="btn-submit-guess" class="btn btn-success" type="submit">✓ Zgadnij</button>
+      <button id="btn-skip-turn" class="btn btn-secondary" type="button">⏭ Pomiń turę</button>
+    </form>
+
+    <!-- Bottom Control Dock -->
+    <footer class="bottom-dock glass">
+      <button id="btn-cam" class="dock-btn" type="button">
+        <span class="dock-icon">🎥</span>
+        <span class="dock-label">Kamera</span>
+      </button>
+
+      <div class="dock-sep"></div>
+
+      <button id="btn-skip-intro" class="dock-btn dock-primary hidden" type="button">
+        <span class="dock-icon">⏭</span>
+        <span class="dock-label">Pomiń wstęp</span>
+      </button>
+
+      <button id="btn-host-skip-turn" class="dock-btn hidden" type="button">
+        <span class="dock-icon">➜</span>
+        <span class="dock-label">Następny gracz</span>
+      </button>
+
+      <button id="btn-end-round" class="dock-btn hidden" type="button">
+        <span class="dock-icon">⏹</span>
+        <span class="dock-label">Zakończ grę</span>
+      </button>
+
+      <div class="dock-sep"></div>
+
+      <button id="btn-leave" class="dock-btn dock-danger" type="button">
+        <span class="dock-icon">🚪</span>
+        <span class="dock-label">Wyjdź</span>
+      </button>
+    </footer>
+  </div>
+
+  <!-- CUSTOM WORD MODAL -->
+  <div id="writing-modal" class="overlay-center hidden">
+    <div class="modal-card glass">
+      <h2>Wpisz tajne hasło</h2>
+      <p id="writing-prompt" class="modal-desc">
+        Wymyśl hasło dla gracza <strong id="writing-target-name">...</strong>
+      </p>
+      <form id="writing-form">
+        <input id="writing-input" class="text-input text-input-lg" type="text" maxlength="32" placeholder="np. Shrek, Goku, Robert Makłowicz..." autocomplete="off" />
+        <p id="writing-error" class="error-text hidden"></p>
+        <button id="btn-submit-word" class="btn btn-primary btn-lg" type="submit">Zatwierdź hasło</button>
+      </form>
+      <div id="writing-waiting" class="waiting-box hidden">
+        <div class="spinner"></div>
+        <p>Hasło wysłane! Czekamy na pozostałych graczy (<span id="writing-progress">0/0</span>)...</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- GAME END MODAL -->
+  <div id="end-modal" class="overlay-center hidden">
+    <div class="modal-card glass">
+      <span class="badge-live">🏆 KONIEC GALI</span>
+      <h2 id="end-title">Wyniki i wszystkie hasła</h2>
+      <ul id="end-results-list" class="results-list"></ul>
+      <div id="end-host-actions" class="modal-actions hidden">
+        <button id="btn-back-lobby" class="btn btn-secondary" type="button">Wróć do lobby</button>
+        <button id="btn-play-again" class="btn btn-primary" type="button">▶ Zagraj ponownie</button>
+      </div>
+      <p id="end-guest-note" class="guest-note hidden">Czekamy, aż host uruchomi kolejną rundę...</p>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>
