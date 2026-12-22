@@ -16,6 +16,8 @@ const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS = 8;
 const WIN_SCORE = 3;
 const HINT_AFTER_TURNS = 6;
+const SECOND_HINT_AFTER_TURNS = 3;
+const CUSTOM_WORDS_PER_PLAYER = 3;
 
 const TEAMS = [
   { id: 'szachta',   name: 'TEAM SZACHTA',   shortName: 'SZACHTA',   spokenShort: 'Szachta',       image: '/assets/teams/szachta.jpg',   color: '#00d4ff' },
@@ -491,28 +493,33 @@ function isGuessCorrect(guess, secret) {
   return false;
 }
 
-function buildHintMask(word) {
+function buildHintMask(word, level = 1) {
   const str = String(word || '').trim();
   if (!str) return '';
-  let revealedFirst = false;
-  let letters = 0;
+  const chars = [...str];
+  const letterIndices = [];
+  for (let i = 0; i < chars.length; i++) {
+    if (chars[i] !== ' ' && !/[-'.]/.test(chars[i])) {
+      letterIndices.push(i);
+    }
+  }
+  const firstIdx = letterIndices.length > 0 ? letterIndices[0] : -1;
+  const lastIdx = letterIndices.length > 1 ? letterIndices[letterIndices.length - 1] : -1;
+
   let out = '';
-  for (const ch of str) {
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
     if (ch === ' ') {
       out += '   ';
     } else if (/[-'.]/.test(ch)) {
       out += `${ch} `;
+    } else if (i === firstIdx || (level >= 2 && i === lastIdx)) {
+      out += `${ch.toUpperCase()} `;
     } else {
-      letters += 1;
-      if (!revealedFirst) {
-        out += `${ch.toUpperCase()} `;
-        revealedFirst = true;
-      } else {
-        out += '_ ';
-      }
+      out += '_ ';
     }
   }
-  return `${out.trim()} (${letters})`;
+  return `${out.trim()} (${letterIndices.length})`;
 }
 
 function formatLine(template, vars = {}) {
@@ -650,20 +657,16 @@ function scheduleSharedCameraCut(room) {
 
     const ordered = getOrderedPlayers(room);
     const currentId = room.turnOrder[room.turnIndex] || ordered[0]?.id || null;
-    const randomPlayer = pickRandom(ordered);
+    const otherPlayers = ordered.filter((p) => p.id !== currentId);
+    const randomOther = otherPlayers.length > 0 ? pickRandom(otherPlayers) : ordered[0];
 
+    // During gameplay ONLY switch between contestants or all contestants at once (never away from stage!)
     const pool = [
       { shot: 'all_contestants', targetId: null },
-      { shot: 'wide_stage', targetId: null },
       { shot: 'player_medium', targetId: currentId },
-      { shot: 'player_closeup', targetId: randomPlayer?.id || currentId },
-      { shot: 'side_sweep', targetId: null },
-      { shot: 'low_hero', targetId: null },
-      { shot: 'host_closeup', targetId: null },
-      { shot: 'cinema_audience', targetId: null },
-      { shot: 'prop_trophy', targetId: null },
-      { shot: 'prop_popcorn', targetId: null },
-      { shot: 'prop_clapper', targetId: null }
+      { shot: 'player_closeup', targetId: currentId },
+      { shot: 'player_medium', targetId: randomOther?.id || currentId },
+      { shot: 'player_closeup', targetId: randomOther?.id || currentId }
     ];
 
     const filtered = pool.filter(
@@ -675,7 +678,64 @@ function scheduleSharedCameraCut(room) {
   }, delay);
 }
 
-function drawFreshWord(room) {
+function drawFromCustomPool(room, forTeamId = null) {
+  if (!room.customPool || room.customPool.length === 0) return null;
+  // Prefer an unused word NOT written by someone on forTeamId
+  let idx = -1;
+  if (forTeamId) {
+    idx = room.customPool.findIndex(
+      (entry) => entry.authorTeamId !== forTeamId && !room.usedWords.has(normalizePolish(entry.word))
+    );
+  }
+  if (idx === -1) {
+    idx = room.customPool.findIndex((entry) => !room.usedWords.has(normalizePolish(entry.word)));
+  }
+  if (idx === -1) return null;
+  const [picked] = room.customPool.splice(idx, 1);
+  if (picked) {
+    room.usedWords.add(normalizePolish(picked.word));
+    return { word: picked.word, category: picked.category || 'Własne' };
+  }
+  return null;
+}
+
+function dealCustomWordsToTeams(room) {
+  room.customPool = shuffle(room.customPool || []);
+  const activeTeams = getActiveTeamIds(room);
+
+  // Deal 3 custom words per team from the shared pool (preferring words not authored by that team)
+  for (let roundIdx = 0; roundIdx < WIN_SCORE; roundIdx++) {
+    for (const tid of activeTeams) {
+      const ts = room.teamStates.get(tid);
+      if (!ts) continue;
+      if (!Array.isArray(ts.customQueue)) ts.customQueue = [];
+      const picked = drawFromCustomPool(room, tid);
+      if (picked) ts.customQueue.push(picked);
+    }
+  }
+
+  // Assign each team's starting word from their 3-word queue (fallback to standard pool only if empty)
+  for (const tid of activeTeams) {
+    const ts = room.teamStates.get(tid);
+    if (!ts) continue;
+    const first = ts.customQueue && ts.customQueue.length > 0
+      ? ts.customQueue.shift()
+      : drawFreshWord(room, tid);
+    ts.word = first.word;
+    ts.wordCategory = first.category;
+  }
+}
+
+function drawFreshWord(room, forTeamId = null) {
+  if (room.settings.mode === 'custom') {
+    const ts = forTeamId ? room.teamStates.get(forTeamId) : null;
+    if (ts && Array.isArray(ts.customQueue) && ts.customQueue.length > 0) {
+      return ts.customQueue.shift();
+    }
+    const fromPool = drawFromCustomPool(room, forTeamId);
+    if (fromPool) return fromPool;
+  }
+
   const pool = pickUniqueWords(room.settings.category, 300);
   const unused = pool.find((entry) => !room.usedWords.has(normalizePolish(entry.word)));
   if (unused) {
@@ -732,20 +792,11 @@ function serializeRoomFor(room, viewerId) {
 
   let myCustomTarget = null;
   if (room.phase === 'writing' && viewer) {
-    if (viewer.customTargetTeamId) {
-      const tInfo = TEAM_MAP.get(viewer.customTargetTeamId);
-      if (tInfo) {
-        myCustomTarget = {
-          isWriter: true,
-          teamId: tInfo.id,
-          name: tInfo.name,
-          color: tInfo.color,
-          submitted: viewer.submittedCustom
-        };
-      }
-    } else {
-      myCustomTarget = { isWriter: false, submitted: true };
-    }
+    myCustomTarget = {
+      isWriter: !viewer.isBot,
+      wordsRequired: CUSTOM_WORDS_PER_PLAYER,
+      submitted: Boolean(viewer.submittedCustom)
+    };
   }
 
   const players = ordered.map((p) => {
@@ -755,6 +806,7 @@ function serializeRoomFor(room, viewerId) {
     const canSeeWord =
       room.phase === 'ended' ||
       (room.phase === 'playing' && !isSameTeam);
+    const hintLevel = ts ? (ts.hintLevel || 0) : 0;
 
     return {
       id: p.id,
@@ -776,11 +828,13 @@ function serializeRoomFor(room, viewerId) {
       camEnabled: p.camEnabled,
       score: ts ? ts.score : 0,
       turnsSinceHit: ts ? ts.turnsSinceHit : 0,
+      turnsSinceFirstHint: ts ? (ts.turnsSinceFirstHint || 0) : 0,
+      hintLevel,
       submittedCustom: p.submittedCustom,
       word: canSeeWord && ts ? ts.word : null,
       wordCategory: canSeeWord && ts ? ts.wordCategory : null,
       wordHidden: (room.phase === 'playing' || room.phase === 'intro') && isSameTeam,
-      hintMask: isSameTeam && ts && ts.hintRevealed && ts.word && room.phase === 'playing' ? buildHintMask(ts.word) : null
+      hintMask: isSameTeam && ts && hintLevel > 0 && ts.word && room.phase === 'playing' ? buildHintMask(ts.word, hintLevel) : null
     };
   });
 
@@ -806,7 +860,13 @@ function serializeRoomFor(room, viewerId) {
     const t = TEAM_MAP.get(viewerTeamId) || TEAMS[0];
     const ts = room.teamStates.get(viewerTeamId);
     const turns = ts ? ts.turnsSinceHit : 0;
-    const revealed = Boolean(ts && ts.hintRevealed);
+    const hintLevel = ts ? (ts.hintLevel || 0) : 0;
+    const turnsSinceFirstHint = ts ? (ts.turnsSinceFirstHint || 0) : 0;
+    let nextHintType = null;
+    if (room.phase === 'playing') {
+      if (hintLevel === 0 && turns >= HINT_AFTER_TURNS) nextHintType = 'first';
+      else if (hintLevel === 1 && turnsSinceFirstHint >= SECOND_HINT_AFTER_TURNS) nextHintType = 'last';
+    }
     myTeam = {
       id: t.id,
       name: t.name,
@@ -815,15 +875,19 @@ function serializeRoomFor(room, viewerId) {
       color: t.color,
       score: ts ? ts.score : 0,
       turnsSinceHit: turns,
-      hintRevealed: revealed,
+      turnsSinceFirstHint,
+      hintLevel,
+      hintRevealed: hintLevel > 0,
       hintAfter: HINT_AFTER_TURNS,
-      hintUnlocked: room.phase === 'playing' && turns >= HINT_AFTER_TURNS && !revealed,
-      hintMask: revealed && ts?.word ? buildHintMask(ts.word) : null,
+      secondHintAfter: SECOND_HINT_AFTER_TURNS,
+      nextHintType,
+      hintUnlocked: nextHintType !== null,
+      hintMask: hintLevel > 0 && ts?.word ? buildHintMask(ts.word, hintLevel) : null,
       memberCount: getTeamMembers(room, viewerTeamId).length
     };
   }
 
-  const writers = ordered.filter((p) => p.customTargetTeamId);
+  const writers = ordered.filter((p) => !p.isBot);
   const currentTurnPlayerId =
     room.phase === 'playing' ? room.turnOrder[room.turnIndex] || null : null;
 
@@ -834,6 +898,7 @@ function serializeRoomFor(room, viewerId) {
     round: room.round,
     winScore: WIN_SCORE,
     hintAfter: HINT_AFTER_TURNS,
+    secondHintAfter: SECOND_HINT_AFTER_TURNS,
     winnerTeamId: room.winnerTeamId,
     turnLocked: room.turnLocked,
     settings: {
@@ -1017,7 +1082,8 @@ async function awardPointToTeam(room, teamId, guessingPlayer = null) {
   const revealedWord = ts.word;
   ts.score += 1;
   ts.turnsSinceHit = 0;
-  ts.hintRevealed = false;
+  ts.hintLevel = 0;
+  ts.turnsSinceFirstHint = 0;
 
   const members = getTeamMembers(room, teamId);
   const memberIds = members.map((m) => m.id);
@@ -1057,7 +1123,7 @@ async function awardPointToTeam(room, teamId, guessingPlayer = null) {
   }
 
   // Fresh shared character for the whole team
-  const fresh = drawFreshWord(room);
+  const fresh = drawFreshWord(room, teamId);
   ts.word = fresh.word;
   ts.wordCategory = fresh.category;
 
@@ -1081,6 +1147,7 @@ async function performGuess(room, player, rawGuess) {
     await awardPointToTeam(room, player.teamId, player);
   } else {
     ts.turnsSinceHit += 1;
+    if (ts.hintLevel === 1) ts.turnsSinceFirstHint = (ts.turnsSinceFirstHint || 0) + 1;
 
     io.to(room.code).emit('game-event', {
       type: 'guess-wrong',
@@ -1095,7 +1162,10 @@ async function performGuess(room, player, rawGuess) {
 
 async function performSkipTurn(room, player) {
   const ts = room.teamStates.get(player.teamId);
-  if (ts) ts.turnsSinceHit += 1;
+  if (ts) {
+    ts.turnsSinceHit += 1;
+    if (ts.hintLevel === 1) ts.turnsSinceFirstHint = (ts.turnsSinceFirstHint || 0) + 1;
+  }
 
   io.to(room.code).emit('game-event', {
     type: 'turn-skipped',
@@ -1196,6 +1266,7 @@ io.on('connection', (socket) => {
       introTargetId: null,
       currentShot: { shot: 'wide_stage', targetId: null },
       usedWords: new Set(),
+      customPool: [],
       teamStates: new Map(),
       introTimer: null,
       botTimer: null,
@@ -1404,6 +1475,7 @@ io.on('connection', (socket) => {
 
     clearRoomTimers(room);
     room.usedWords.clear();
+    room.customPool = [];
     room.teamStates.clear();
     room.winnerTeamId = null;
 
@@ -1414,7 +1486,9 @@ io.on('connection', (socket) => {
         word: null,
         wordCategory: null,
         turnsSinceHit: 0,
-        hintRevealed: false
+        turnsSinceFirstHint: 0,
+        hintLevel: 0,
+        customQueue: []
       });
     }
 
@@ -1425,25 +1499,34 @@ io.on('connection', (socket) => {
 
     if (room.settings.mode === 'custom') {
       room.phase = 'writing';
-      for (let i = 0; i < activeTeams.length; i++) {
-        const writerTeamId = activeTeams[i];
-        const targetTeamId = activeTeams[(i + 1) % activeTeams.length];
-        const captain = getTeamMembers(room, writerTeamId)[0];
-        if (!captain) continue;
-        captain.customTargetTeamId = targetTeamId;
-        if (captain.isBot) {
-          const picked = drawFreshWord(room);
-          captain.submittedCustom = true;
-          const targetTs = room.teamStates.get(targetTeamId);
-          targetTs.word = picked.word;
-          targetTs.wordCategory = 'Od bota';
+      // Bots automatically contribute 3 unique words each into the shared custom pool
+      const botSeen = new Set();
+      for (const p of room.players.values()) {
+        if (p.isBot) {
+          p.submittedCustom = true;
+          const botPicks = pickUniqueWords(room.settings.category, CUSTOM_WORDS_PER_PLAYER + 10);
+          let added = 0;
+          for (const bp of botPicks) {
+            if (added >= CUSTOM_WORDS_PER_PLAYER) break;
+            const norm = normalizePolish(bp.word);
+            if (!botSeen.has(norm)) {
+              botSeen.add(norm);
+              room.customPool.push({
+                word: bp.word,
+                category: 'Własne (Bot)',
+                authorId: p.id,
+                authorTeamId: p.teamId
+              });
+              added += 1;
+            }
+          }
         }
       }
-      broadcastSystemChat(room, 'Kapitanowie drużyn wpisują pierwsze tajne postacie dla rywali!');
+      broadcastSystemChat(room, `Każdy uczestnik wpisuje po ${CUSTOM_WORDS_PER_PLAYER} tajne postacie do wspólnej puli!`);
       broadcastRoom(room);
     } else {
       for (const tid of activeTeams) {
-        const picked = drawFreshWord(room);
+        const picked = drawFreshWord(room, tid);
         const ts = room.teamStates.get(tid);
         ts.word = picked.word;
         ts.wordCategory = picked.category;
@@ -1454,30 +1537,56 @@ io.on('connection', (socket) => {
     if (typeof ack === 'function') ack({ ok: true });
   });
 
-  socket.on('submit-custom-word', ({ word } = {}, ack) => {
+  socket.on('submit-custom-word', ({ words, word } = {}, ack) => {
     const room = rooms.get(socketRoomMap.get(socket.id));
     if (!room || room.phase !== 'writing') return;
     const writer = room.players.get(socket.id);
-    if (!writer || !writer.customTargetTeamId) return;
+    if (!writer || writer.isBot || writer.submittedCustom) return;
 
-    const clean = sanitizeWord(word);
-    if (clean.length < 2) {
-      if (typeof ack === 'function') ack({ ok: false, error: 'Wpisz postać (min. 2 znaki).' });
+    const rawList = Array.isArray(words) ? words : (word ? [word] : []);
+    if (rawList.length < CUSTOM_WORDS_PER_PLAYER) {
+      if (typeof ack === 'function') {
+        ack({ ok: false, error: `Wpisz wszystkie ${CUSTOM_WORDS_PER_PLAYER} postacie.` });
+      }
       return;
     }
 
-    const targetTs = room.teamStates.get(writer.customTargetTeamId);
-    if (!targetTs) return;
+    const cleaned = [];
+    const localSeen = new Set();
+    for (let i = 0; i < CUSTOM_WORDS_PER_PLAYER; i++) {
+      const clean = sanitizeWord(rawList[i]);
+      if (clean.length < 2) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: `Postać nr ${i + 1} musi mieć co najmniej 2 znaki.` });
+        }
+        return;
+      }
+      const norm = normalizePolish(clean);
+      if (localSeen.has(norm)) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: 'Wszystkie 3 wpisane postacie muszą być różne.' });
+        }
+        return;
+      }
+      localSeen.add(norm);
+      cleaned.push(clean);
+    }
 
     writer.submittedCustom = true;
-    targetTs.word = clean;
-    targetTs.wordCategory = 'Własne';
-    room.usedWords.add(normalizePolish(clean));
+    for (const w of cleaned) {
+      room.customPool.push({
+        word: w,
+        category: 'Własne',
+        authorId: writer.id,
+        authorTeamId: writer.teamId
+      });
+    }
 
     if (typeof ack === 'function') ack({ ok: true });
 
-    const writers = [...room.players.values()].filter((p) => p.customTargetTeamId);
-    if (writers.every((w) => w.submittedCustom)) {
+    const humanWriters = [...room.players.values()].filter((p) => !p.isBot);
+    if (humanWriters.every((w) => w.submittedCustom)) {
+      dealCustomWordsToTeams(room);
       startIntroSequence(room);
     } else {
       broadcastRoom(room);
@@ -1500,16 +1609,18 @@ io.on('connection', (socket) => {
 
     const ts = room.teamStates.get(player.teamId);
     const team = TEAM_MAP.get(player.teamId);
-    if (!ts || !team || ts.hintRevealed || ts.turnsSinceHit < HINT_AFTER_TURNS) return;
+    if (!ts || !team) return;
 
-    ts.hintRevealed = true;
-    const line = formatLine(pickRandom(HINT_LINES), {
-      team: teamNom(team),
-      teamGen: teamGen(team)
-    });
-    broadcastSystemChat(room, `💡 ${team.name} użył podpowiedzi (pierwsza litera)!`);
-    broadcastRoom(room);
-    emitHostSay(room, line, { expectedPhase: 'playing' });
+    if (ts.hintLevel === 0 && ts.turnsSinceHit >= HINT_AFTER_TURNS) {
+      ts.hintLevel = 1;
+      ts.turnsSinceFirstHint = 0;
+      broadcastSystemChat(room, `💡 ${team.name} odkrył pierwszą literę!`);
+      broadcastRoom(room);
+    } else if (ts.hintLevel === 1 && (ts.turnsSinceFirstHint || 0) >= SECOND_HINT_AFTER_TURNS) {
+      ts.hintLevel = 2;
+      broadcastSystemChat(room, `💡 ${team.name} odkrył ostatnią literę!`);
+      broadcastRoom(room);
+    }
   });
 
   socket.on('submit-guess', ({ guess } = {}, ack) => {
@@ -1573,6 +1684,7 @@ io.on('connection', (socket) => {
     room.winnerTeamId = null;
     room.introTargetId = null;
     room.turnLocked = false;
+    room.customPool = [];
     room.teamStates.clear();
     for (const p of room.players.values()) {
       p.submittedCustom = false;
